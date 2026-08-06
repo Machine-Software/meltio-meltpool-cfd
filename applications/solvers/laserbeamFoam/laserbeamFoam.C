@@ -155,6 +155,11 @@ int main(int argc, char *argv[])
                 #include "isoAdvector/alphaEqnSubCycle.H"
             }
 
+            if (wireFeed)
+            {
+                #include "wireMarkerEqn.H"
+            }
+
             #include "updateProps.H"
 
             // Update the laser deposition field

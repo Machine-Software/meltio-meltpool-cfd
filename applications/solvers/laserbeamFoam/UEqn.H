@@ -74,10 +74,21 @@ fvVectorMatrix UEqn
 if (movingFrame)
 {
     // Retarget the Darcy solidification sink: together with the
-    // implicit fvm::Sp(DC, U) above this gives DC*(U - Usubstrate),
-    // driving solidified material to the substrate velocity rather
-    // than to rest.
-    UEqn -= DC*Usubstrate;
+    // implicit fvm::Sp(DC, U) above this gives DC*(U - Utarget),
+    // driving solidified material to Utarget rather than to rest.
+    // Without wire feeding Utarget is the uniform substrate velocity;
+    // with it, unmelted wire (wireMarker = 1) is instead driven down
+    // the feed axis, so one Darcy sink serves both solid regions.
+    // Molten cells are unaffected either way (DC -> 0 there).
+    if (wireFeed)
+    {
+        UEqn -=
+            DC*((1.0 - wireMarker)*Usubstrate + wireMarker*Uwire);
+    }
+    else
+    {
+        UEqn -= DC*Usubstrate;
+    }
 }
 
 UEqn.relax();

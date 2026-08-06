@@ -714,6 +714,63 @@ if (movingFrame)
         << Usubstrate.value() << " m/s" << endl;
 }
 
+// Wire feeding.  When a non-zero
+//
+//     wireVelocity (ux uy uz);   // m/s, default (0 0 0)
+//
+// is present in transportProperties the co-moving Darcy sink becomes
+// per-region: solid metal that entered through the wire inlet is driven
+// to wireVelocity, everything else solid is driven to substrateVelocity.
+// The two regions are told apart by the passive marker wireMarker below.
+// Requires the co-moving frame (substrateVelocity); on its own a wire
+// velocity would have nothing to be "per-region" against.
+const dimensionedVector Uwire
+(
+    "wireVelocity",
+    dimVelocity,
+    transportProperties.lookupOrDefault<vector>
+    (
+        "wireVelocity",
+        vector::zero
+    )
+);
+
+const bool wireFeed(movingFrame && mag(Uwire.value()) > SMALL);
+
+if (wireFeed)
+{
+    Info<< "Wire feed active: wireVelocity = "
+        << Uwire.value() << " m/s" << endl;
+}
+else if (mag(Uwire.value()) > SMALL)
+{
+    FatalErrorInFunction
+        << "wireVelocity is set but substrateVelocity is not: the wire"
+        << " region marker only means something in the co-moving frame."
+        << exit(FatalError);
+}
+
+// Passive wire marker: 1 = metal that entered through the wire inlet and
+// has not yet melted, 0 = substrate/bead metal (and gas).  Advected with
+// the flow; destroyed by melting, because once a parcel has been through
+// the pool it belongs to the bead and must travel with the substrate.
+// Read if the case supplies it (that is where the inlet BC lives),
+// otherwise a harmless uniform zero - so non-wire cases are untouched.
+volScalarField wireMarker
+(
+    IOobject
+    (
+        "wireMarker",
+        runTime.timeName(),
+        mesh,
+        IOobject::READ_IF_PRESENT,
+        wireFeed ? IOobject::AUTO_WRITE : IOobject::NO_WRITE
+    ),
+    mesh,
+    dimensionedScalar("wireMarker", dimless, 0.0),
+    zeroGradientFvPatchScalarField::typeName
+);
+
 
 
 // volVectorField gradAlpha(fvc::grad(alpha1));
