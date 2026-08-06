@@ -15,9 +15,22 @@ The numerical template is the upstream ``fiveLasersOnSubstrate`` tutorial (schem
 solution controls, boundary types are copied verbatim; only geometry, gravity,
 material solidus/liquidus/sigma → 316L, lasers and time controls are rewritten).
 
+``--moving-frame`` flips the kinematics: the lasers (and optional wire stub) stay
+put and the substrate streams underneath them at the commanded speed — the solver's
+``substrateVelocity`` co-moving-frame support (Darcy sink retargeted to the
+substrate velocity) plus inlet/outlet boundaries make the bead quasi-steady. The
+domain becomes two stacked blocks so the x+ boundary splits into ``inletMetal``
+(z<0: U/T/alpha fixed to the incoming substrate) and ``inletGas`` (z>0:
+inletOutlet), while the whole x− side is ONE combined ``outlet`` patch across both
+blocks (pressure-anchored outflow) — one patch per side was simpler than two and
+the metal/gas split carries no information on the outflow side. All other patch
+names are unchanged so the template initial fields still apply; the new patches'
+boundaryField entries are inserted programmatically.
+
 Usage:
     python3 make_case.py CASE_DEF.json OUT_DIR [--template DIR] [--mesh-um 75]
                          [--track-mm 0.8] [--np 4]
+                         [--moving-frame --end-time-ms 60]
 
 stdlib-only; run from the repo so the default template path resolves.
 """
@@ -27,6 +40,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import shutil
 from pathlib import Path
 
@@ -78,6 +92,13 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--smoke", action="store_true",
                    help="two-frame smoke test: endTime 2e-5s, write every 1e-5s "
                         "(~40 steps) — is anything fundamentally broken?")
+    p.add_argument("--moving-frame", action="store_true",
+                   help="co-moving frame: lasers/wire stationary, substrate streams "
+                        "at -speed along x (solver substrateVelocity + inletMetal/"
+                        "inletGas/outlet patches); needs --end-time-ms")
+    p.add_argument("--end-time-ms", type=float, default=None,
+                   help="endTime [ms] for --moving-frame (the quasi-steady horizon; "
+                        "there is no track length to derive it from)")
     return p.parse_args()
 
 
@@ -110,6 +131,40 @@ def replace_entry(path: Path, key: str, value: str, count_expected: int | None =
     path.write_text("\n".join(lines) + "\n")
 
 
+def _drop_patch(text: str, name: str) -> str:
+    """Remove a `name { ... }` block from a boundaryField (brace-matched)."""
+    m = re.search(rf"\n[ \t]*{name}\s*\{{", text)
+    if not m:
+        raise SystemExit(f"initial field: patch {name!r} not found")
+    i = text.index("{", m.start())
+    depth, j = 0, i
+    while j < len(text):
+        if text[j] == "{":
+            depth += 1
+        elif text[j] == "}":
+            depth -= 1
+            if depth == 0:
+                break
+        j += 1
+    return text[: m.start()] + text[j + 1:]
+
+
+def _add_patches(text: str, block: str) -> str:
+    """Insert patch blocks just before the defaultFaces entry."""
+    m = re.search(r"\n[ \t]*defaultFaces\s*\{", text)
+    if not m:
+        raise SystemExit("initial field: defaultFaces anchor not found")
+    return text[: m.start()] + "\n" + block.rstrip("\n") + text[m.start():]
+
+
+def _retarget_boundaries(path: Path, new_blocks: str) -> None:
+    """leftWall/rightWall are replaced by inletMetal/inletGas/outlet."""
+    text = path.read_text()
+    for name in ("rightWall", "leftWall"):
+        text = _drop_patch(text, name)
+    path.write_text(_add_patches(text, new_blocks))
+
+
 def main() -> int:
     args = parse_args()
     spec = json.loads(args.case_def.read_text())
@@ -127,14 +182,27 @@ def main() -> int:
     t0_k = float(spec["t0_c"]) + 273.15
     track_m = args.track_mm * 1e-3
     end_time = track_m / speed
+    if args.moving_frame:
+        if args.end_time_ms is None and not args.smoke:
+            raise SystemExit("--moving-frame needs --end-time-ms "
+                             "(no track length to derive endTime from)")
+        end_time = (args.end_time_ms or 1.0) * 1e-3
     h = args.mesh_um * 1e-6                            # cell size [m]
 
     # Domain [m], z-up, substrate surface at z=0. Sized to ring+spot+track.
+    # Moving frame: the head is stationary, so the track allowance moves to the
+    # downstream (x−) side instead — room for the advected bead to end well
+    # before the outlet (v*endTime of material passes through).
     reach = (RING_R_MM + SPOT_R_MM) * 1e-3 + 4 * h
-    x0, x1 = -reach - 3e-4, reach + track_m + 5e-4
+    if args.moving_frame:
+        x0, x1 = -reach - 3e-4 - speed * end_time, reach + 5e-4
+    else:
+        x0, x1 = -reach - 3e-4, reach + track_m + 5e-4
     y0, y1 = -reach - 2e-4, reach + 2e-4
     z0, z1 = -8e-4, (15e-4 if args.wire_stub else 5e-4)
-    nx, ny, nz = (max(8, round((b - a) / h)) for a, b in ((x0, x1), (y0, y1), (z0, z1)))
+    nx, ny = (max(8, round((b - a) / h)) for a, b in ((x0, x1), (y0, y1)))
+    nz_bot, nz_top = max(4, round(-z0 / h)), max(4, round(z1 / h))
+    nz = nz_bot + nz_top
 
     out = args.out.resolve()
     if out.exists():
@@ -147,45 +215,76 @@ def main() -> int:
         (out / junk).unlink(missing_ok=True)
 
     um = 1e6  # blockMeshDict is written with convertToMeters 1e-6
-    v = [(x0, y0, z0), (x1, y0, z0), (x1, y1, z0), (x0, y1, z0),
-         (x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1)]
+    if args.moving_frame:
+        # Two stacked blocks (substrate z<0, gas z>0) so the x± boundaries can
+        # split at z=0: x+ -> inletMetal/inletGas, x- -> ONE combined outlet.
+        v = [(x, y, z) for z in (z0, 0.0, z1)
+             for x, y in ((x0, y0), (x1, y0), (x1, y1), (x0, y1))]
+        blocks = (
+            f"    hex (0 1 2 3 4 5 6 7) ({nx} {ny} {nz_bot}) simpleGrading (1 1 1)\n"
+            f"    hex (4 5 6 7 8 9 10 11) ({nx} {ny} {nz_top}) simpleGrading (1 1 1)\n"
+        )
+        boundary = (
+            "    lowerWall\n    {\n        type wall;\n        faces ((0 3 2 1));\n    }\n"
+            "    atmosphere\n    {\n        type patch;\n        faces ((8 9 10 11));\n    }\n"
+            "    inletMetal\n    {\n        type patch;\n        faces ((1 2 6 5));\n    }\n"
+            "    inletGas\n    {\n        type patch;\n        faces ((5 6 10 9));\n    }\n"
+            "    outlet\n    {\n        type patch;\n        faces ((0 4 7 3) (4 8 11 7));\n    }\n"
+            "    frontAndBack\n    {\n        type patch;\n"
+            "        faces ((0 1 5 4) (3 7 6 2) (4 5 9 8) (7 11 10 6));\n    }\n"
+        )
+    else:
+        v = [(x0, y0, z0), (x1, y0, z0), (x1, y1, z0), (x0, y1, z0),
+             (x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1)]
+        blocks = f"    hex (0 1 2 3 4 5 6 7) ({nx} {ny} {nz}) simpleGrading (1 1 1)\n"
+        boundary = (
+            "    lowerWall\n    {\n        type wall;\n        faces ((0 3 2 1));\n    }\n"
+            "    atmosphere\n    {\n        type patch;\n        faces ((4 5 6 7));\n    }\n"
+            "    leftWall\n    {\n        type patch;\n        faces ((0 4 7 3));\n    }\n"
+            "    rightWall\n    {\n        type patch;\n        faces ((1 2 6 5));\n    }\n"
+            "    frontAndBack\n    {\n        type patch;\n        faces ((0 1 5 4) (3 7 6 2));\n    }\n"
+        )
     verts = "\n".join(f"    ({p[0]*um:.1f} {p[1]*um:.1f} {p[2]*um:.1f})//{i}"
                       for i, p in enumerate(v))
     (out / "system/blockMeshDict").write_text(
         foam_header("dictionary", "blockMeshDict", "system")
         + "convertToMeters 1e-6;\n\nvertices\n(\n" + verts + "\n);\n\n"
-        + f"blocks\n(\n    hex (0 1 2 3 4 5 6 7) ({nx} {ny} {nz}) simpleGrading (1 1 1)\n);\n\n"
+        + "blocks\n(\n" + blocks + ");\n\n"
         + "edges\n(\n);\n\n"
-        + "boundary\n(\n"
-        + "    lowerWall\n    {\n        type wall;\n        faces ((0 3 2 1));\n    }\n"
-        + "    atmosphere\n    {\n        type patch;\n        faces ((4 5 6 7));\n    }\n"
-        + "    leftWall\n    {\n        type patch;\n        faces ((0 4 7 3));\n    }\n"
-        + "    rightWall\n    {\n        type patch;\n        faces ((1 2 6 5));\n    }\n"
-        + "    frontAndBack\n    {\n        type patch;\n        faces ((0 1 5 4) (3 7 6 2));\n    }\n"
+        + "boundary\n(\n" + boundary
         + ");\n\nmergePatchPairs\n(\n);\n")
 
     (out / "constant/g").write_text(
         foam_header("uniformDimensionedVectorField", "g", "constant")
         + "dimensions      [0 1 -2 0 0 0 0];\nvalue           (0 0 -9.81);\n")
 
+    # Moving frame: initialise solid metal already at the substrate velocity so
+    # there is no spin-up transient against the inlet (the Darcy sink would do
+    # it within microseconds anyway).
+    u_sub = f"({-speed:.6e} 0 0)"
+    metal_values = "            volScalarFieldValue alpha.metal 1\n"
+    if args.moving_frame:
+        metal_values += f"            volVectorFieldValue U {u_sub}\n"
     wire_region = ""
     if args.wire_stub:
         # Static O-1.0mm wire stub standing on the substrate at the ring centre.
         # Solid (T < solidus -> Darcy damping) so it holds shape until the beams
         # melt it — the laser-wire interaction testbed before real feeding.
+        # (Moving frame: the stub is solid, so the retargeted Darcy sink advects
+        # it with the substrate until the beams consume it.)
         wire_region = (
             "    cylinderToCell\n    {\n"
             "        p1 (0 0 -0.1e-3);\n"
             "        p2 (0 0 1.1e-3);\n"
             "        radius 0.5e-3;\n"
-            "        fieldValues\n        (\n            volScalarFieldValue alpha.metal 1\n        );\n    }\n"
+            "        fieldValues\n        (\n" + metal_values + "        );\n    }\n"
         )
     (out / "system/setFieldsDict").write_text(
         foam_header("dictionary", "setFieldsDict", "system")
         + "defaultFieldValues\n(\n    volScalarFieldValue alpha.metal 0\n);\n\n"
         + "regions\n(\n    boxToCell\n    {\n"
         + f"        box (-1 -1 -1) (1 1 0);\n"
-        + "        fieldValues\n        (\n            volScalarFieldValue alpha.metal 1\n        );\n    }\n"
+        + "        fieldValues\n        (\n" + metal_values + "        );\n    }\n"
         + wire_region
         + ");\n")
 
@@ -202,9 +301,11 @@ def main() -> int:
         L = lift / math.cos(inc)
         origin = tuple(t - L * di for t, di in zip(target, d))
         pos = out / f"constant/timeVsLaserPosition{k}"
+        # Moving frame: the head is stationary — the substrate travels instead.
+        x_end = origin[0] if args.moving_frame else origin[0] + track_m
         pos.write_text("(\n"
                        f"    (0    ({origin[0]:.6e} {origin[1]:.6e} {origin[2]:.6e}))\n"
-                       f"    ({end_time:.6e}    ({origin[0]+track_m:.6e} {origin[1]:.6e} {origin[2]:.6e}))\n"
+                       f"    ({end_time:.6e}    ({x_end:.6e} {origin[1]:.6e} {origin[2]:.6e}))\n"
                        ")\n")
         pk = power / N_LASERS * scale[k]
         (out / f"constant/timeVsLaserPower{k}").write_text(
@@ -251,11 +352,85 @@ def main() -> int:
     tp.write_text("\n".join(lines) + "\n")
     replace_entry(tp, "sigma", f"{SIGMA_N_M}")
 
+    if args.moving_frame:
+        # Solver-side co-moving frame: the Darcy solidification sink drives
+        # solid material to this velocity instead of rest (default (0 0 0)
+        # keeps the stock behaviour).
+        with tp.open("a") as fh:
+            fh.write("\n// Co-moving frame (tools/make_case.py --moving-frame):\n"
+                     "// solidified material is driven to the substrate velocity.\n"
+                     f"substrateVelocity {u_sub};\n")
+
+        # leftWall/rightWall became outlet / inletMetal+inletGas; splice the new
+        # boundaryField entries into every template initial field.
+        _retarget_boundaries(out / "initial/U", (
+            "    inletMetal\n    {\n"
+            "        type            fixedValue;\n"
+            f"        value           uniform {u_sub};\n    }}\n"
+            "    inletGas\n    {\n"
+            "        type            inletOutlet;\n"
+            "        inletValue      uniform (0 0 0);\n"
+            "        value           uniform (0 0 0);\n    }\n"
+            "    outlet\n    {\n"
+            "        type            inletOutlet;\n"
+            "        inletValue      uniform (0 0 0);\n"
+            "        value           uniform (0 0 0);\n    }\n"))
+        _retarget_boundaries(out / "initial/T", (
+            "    inletMetal\n    {\n"
+            "        type            fixedValue;\n"
+            f"        value           uniform {t0_k:.2f};\n    }}\n"
+            "    inletGas\n    {\n"
+            "        type            inletOutlet;\n"
+            f"        inletValue      uniform {t0_k:.2f};\n"
+            f"        value           uniform {t0_k:.2f};\n    }}\n"
+            "    outlet\n    {\n"
+            "        type            zeroGradient;\n    }\n"))
+        _retarget_boundaries(out / "initial/alpha.metal", (
+            "    inletMetal\n    {\n"
+            "        type            fixedValue;\n"
+            "        value           uniform 1;\n    }\n"
+            "    inletGas\n    {\n"
+            "        type            inletOutlet;\n"
+            "        inletValue      uniform 0;\n"
+            "        value           uniform 0;\n    }\n"
+            "    outlet\n    {\n"
+            "        type            zeroGradient;\n    }\n"))
+        _retarget_boundaries(out / "initial/p_rgh", (
+            "    inletMetal\n    {\n"
+            "        type            fixedFluxPressure;\n"
+            "        value           uniform 0;\n    }\n"
+            "    inletGas\n    {\n"
+            "        type            fixedFluxPressure;\n"
+            "        value           uniform 0;\n    }\n"
+            "    outlet\n    {\n"
+            "        type            totalPressure;\n"
+            "        p0              uniform 0;\n"
+            "        U               U;\n"
+            "        phi             phi;\n    }\n"))
+        _retarget_boundaries(out / "initial/Laser_boundary", (
+            "    inletMetal\n    {\n"
+            "        type            fixedValue;\n"
+            "        value           uniform -1.0;\n    }\n"
+            "    inletGas\n    {\n"
+            "        type            fixedValue;\n"
+            "        value           uniform -1.0;\n    }\n"
+            "    outlet\n    {\n"
+            "        type            fixedValue;\n"
+            "        value           uniform -1.0;\n    }\n"))
+
     (out / "case-def.json").write_text(json.dumps(spec, indent=2) + "\n")
+    moving_note = ""
+    if args.moving_frame:
+        moving_note = (
+            f"- MOVING FRAME: head/wire stationary, substrate streams at "
+            f"({-speed*1e3:.1f} 0 0) mm/s (transportProperties substrateVelocity; "
+            "x+ = inletMetal/inletGas, x- = one combined outlet patch, "
+            "pressure-anchored)\n")
     (out / "README.md").write_text(
         "Generated by tools/make_case.py — 9-beam M600 ring on bare substrate.\n\n"
         f"- case-def: see case-def.json (t0 {t0_k:.0f} K, {power:.0f} W total, "
         f"{speed*1e3:.1f} mm/s, track {args.track_mm} mm, endTime {end_time:.4g} s)\n"
+        + moving_note +
         f"- mesh {args.mesh_um:.0f} um -> {nx}x{ny}x{nz} = {nx*ny*nz} cells\n"
         f"- head: {N_LASERS} beams, ring r {RING_R_MM} mm, incidence {INCIDENCE_DEG} deg, "
         f"spot r {SPOT_R_MM} mm; per-beam scale {scale}\n"
@@ -263,7 +438,8 @@ def main() -> int:
         "overrides; full 316L property audit is TODO\n\n"
         "Run:  blockMesh && cp -r initial 0 && setFields && decomposePar "
         "&& mpirun -np <n> laserbeamFoam -parallel\n")
-    print(f"case written: {out}\n  mesh {nx}x{ny}x{nz}={nx*ny*nz} cells, endTime {end_time:.4g}s, "
+    frame = " [moving frame]" if args.moving_frame else ""
+    print(f"case written: {out}{frame}\n  mesh {nx}x{ny}x{nz}={nx*ny*nz} cells, endTime {end_time:.4g}s, "
           f"{N_LASERS} beams @ {power/N_LASERS:.0f} W nominal each")
     return 0
 
