@@ -72,6 +72,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--track-mm", type=float, default=0.8, help="travel distance [mm]")
     p.add_argument("--np", type=int, default=4, help="decomposition subdomains")
     p.add_argument("--writes", type=int, default=20, help="written time steps")
+    p.add_argument("--wire-stub", action="store_true",
+                   help="place a static O-1.0mm 316L wire stub on the ring axis "
+                        "(z 0..1.1mm; the beam cone hits its flank at z~0.54mm)")
+    p.add_argument("--smoke", action="store_true",
+                   help="two-frame smoke test: endTime 2e-5s, write every 1e-5s "
+                        "(~40 steps) — is anything fundamentally broken?")
     return p.parse_args()
 
 
@@ -127,7 +133,7 @@ def main() -> int:
     reach = (RING_R_MM + SPOT_R_MM) * 1e-3 + 4 * h
     x0, x1 = -reach - 3e-4, reach + track_m + 5e-4
     y0, y1 = -reach - 2e-4, reach + 2e-4
-    z0, z1 = -8e-4, 5e-4
+    z0, z1 = -8e-4, (15e-4 if args.wire_stub else 5e-4)
     nx, ny, nz = (max(8, round((b - a) / h)) for a, b in ((x0, x1), (y0, y1), (z0, z1)))
 
     out = args.out.resolve()
@@ -162,12 +168,26 @@ def main() -> int:
         foam_header("uniformDimensionedVectorField", "g", "constant")
         + "dimensions      [0 1 -2 0 0 0 0];\nvalue           (0 0 -9.81);\n")
 
+    wire_region = ""
+    if args.wire_stub:
+        # Static O-1.0mm wire stub standing on the substrate at the ring centre.
+        # Solid (T < solidus -> Darcy damping) so it holds shape until the beams
+        # melt it — the laser-wire interaction testbed before real feeding.
+        wire_region = (
+            "    cylinderToCell\n    {\n"
+            "        p1 (0 0 -0.1e-3);\n"
+            "        p2 (0 0 1.1e-3);\n"
+            "        radius 0.5e-3;\n"
+            "        fieldValues\n        (\n            volScalarFieldValue alpha.metal 1\n        );\n    }\n"
+        )
     (out / "system/setFieldsDict").write_text(
         foam_header("dictionary", "setFieldsDict", "system")
         + "defaultFieldValues\n(\n    volScalarFieldValue alpha.metal 0\n);\n\n"
         + "regions\n(\n    boxToCell\n    {\n"
         + f"        box (-1 -1 -1) (1 1 0);\n"
-        + "        fieldValues\n        (\n            volScalarFieldValue alpha.metal 1\n        );\n    }\n);\n")
+        + "        fieldValues\n        (\n            volScalarFieldValue alpha.metal 1\n        );\n    }\n"
+        + wire_region
+        + ");\n")
 
     # Lasers: ring point k at azimuth phi, tilted 25° from vertical toward the axis,
     # origin lifted 0.4 mm above the surface along the reversed beam direction.
@@ -207,8 +227,13 @@ def main() -> int:
 
     # Time controls, decomposition, initial temperature, 316L phase window.
     cd = out / "system/controlDict"
-    replace_entry(cd, "endTime", f"{end_time:.6e}")
-    replace_entry(cd, "writeInterval", f"{end_time/args.writes:.6e}")
+    if args.smoke:
+        end_time = 2e-5
+        replace_entry(cd, "endTime", f"{end_time:.6e}")
+        replace_entry(cd, "writeInterval", "1.0e-5")
+    else:
+        replace_entry(cd, "endTime", f"{end_time:.6e}")
+        replace_entry(cd, "writeInterval", f"{end_time/args.writes:.6e}")
     replace_entry(cd, "deltaT", "1.0e-7")
     replace_entry(out / "system/decomposeParDict", "numberOfSubdomains", str(args.np))
     replace_entry(out / "initial/T", "internalField", f"uniform {t0_k:.2f}")
