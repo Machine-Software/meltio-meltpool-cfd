@@ -589,7 +589,7 @@ def main() -> int:
         _sub_once(out / "system/fvSchemes",
                   "    div(rhophicp,T)   Gauss upwind;",
                   "    div(rhophicp,T)   Gauss upwind;\n"
-                  "    div(phi,wireMarker) Gauss upwind;")
+                  "    div(phiWire,wireMarker) Gauss upwind;")
         _sub_once(out / "system/fvSolution",
                   "    TFinal\n    {\n        $T;\n    }",
                   "    TFinal\n    {\n        $T;\n    }\n\n"
