@@ -27,10 +27,24 @@ the metal/gas split carries no information on the outflow side. All other patch
 names are unchanged so the template initial fields still apply; the new patches'
 boundaryField entries are inserted programmatically.
 
+``--wire-feed`` adds continuous wire on top of the co-moving frame (it implies
+``--moving-frame``): a column of solid metal standing on the ring axis, fed from
+the top boundary through a dedicated ``wireInlet`` patch (alpha.metal 1, U
+(0 0 −v_wire), T = wire feed temperature). The column is initialised full height so
+there is no detached-inlet transient at t=0. The patch is carved out of
+``atmosphere`` by ``topoSet`` + ``createPatch`` rather than by splitting blocks, and
+is a SQUARE of the same area as the Ø1.0 mm wire — at 75–150 µm cells a circle is a
+5–12 cell staircase anyway, and the square snaps exactly to the mesh. The feed
+velocity is rescaled by (circle area)/(square area) so the volumetric feed rate is
+the nominal one to machine precision; both numbers are printed and recorded in the
+generated README. In wire-feed mode the domain bounds are snapped to whole cells
+about x=y=0 so the feed axis sits on a cell corner and the column is symmetric.
+
 Usage:
     python3 make_case.py CASE_DEF.json OUT_DIR [--template DIR] [--mesh-um 75]
                          [--track-mm 0.8] [--np 4]
                          [--moving-frame --end-time-ms 60]
+                         [--wire-feed [--wire-top-mm 1.2]]
 
 stdlib-only; run from the repo so the default template path resolves.
 """
@@ -49,6 +63,7 @@ N_LASERS = 9
 RING_R_MM = 0.75
 INCIDENCE_DEG = 25.0
 SPOT_R_MM = 0.6
+WIRE_D_MM = 1.0  # machine feedstock diameter
 
 # 316L (Jochman et al. 2026 Table 5 / Fig. 11)
 T_SOLIDUS_K = 1673.0
@@ -96,6 +111,12 @@ def parse_args() -> argparse.Namespace:
                    help="co-moving frame: lasers/wire stationary, substrate streams "
                         "at -speed along x (solver substrateVelocity + inletMetal/"
                         "inletGas/outlet patches); needs --end-time-ms")
+    p.add_argument("--wire-feed", action="store_true",
+                   help="continuous wire fed down the ring axis through a wireInlet "
+                        "patch carved out of atmosphere (implies --moving-frame)")
+    p.add_argument("--wire-top-mm", type=float, default=1.2,
+                   help="gas-side domain height [mm] in --wire-feed mode: the wire "
+                        "column spans z 0..this and the inlet sits on top")
     p.add_argument("--end-time-ms", type=float, default=None,
                    help="endTime [ms] for --moving-frame (the quasi-steady horizon; "
                         "there is no track length to derive it from)")
@@ -165,14 +186,36 @@ def _retarget_boundaries(path: Path, new_blocks: str) -> None:
     path.write_text(_add_patches(text, new_blocks))
 
 
+def _sub_once(path: Path, old: str, new: str) -> None:
+    """Exactly-once literal replacement in a generated dictionary."""
+    text = path.read_text()
+    if text.count(old) != 1:
+        raise SystemExit(f"{path}: anchor {old.splitlines()[0]!r} "
+                         f"found {text.count(old)}x, expected 1")
+    path.write_text(text.replace(old, new))
+
+
+def _append_patches(path: Path, new_blocks: str) -> None:
+    """Add patch blocks to an already-retargeted boundaryField."""
+    path.write_text(_add_patches(path.read_text(), new_blocks))
+
+
 def main() -> int:
     args = parse_args()
     spec = json.loads(args.case_def.read_text())
     for k in ("power_w", "speed_mm_s", "wire_feed_mm_s", "wd_mm", "t0_c", "geometry_class"):
         if k not in spec:
             raise SystemExit(f"case-def missing {k!r}")
-    if spec["geometry_class"] != "substrate":
-        raise SystemExit("v0 supports geometry_class 'substrate' only (no wire yet)")
+    if args.wire_feed:
+        # Wire feeding only means something against a moving substrate: the
+        # per-region Darcy target needs two regions to choose between.
+        args.moving_frame = True
+        if spec["geometry_class"] not in ("substrate", "bulk"):
+            raise SystemExit("--wire-feed supports geometry_class "
+                             "'substrate' or 'bulk'")
+    elif spec["geometry_class"] != "substrate":
+        raise SystemExit("without --wire-feed only geometry_class 'substrate' "
+                         "is supported (no wire)")
     scale = spec.get("laser_scale") or [1.0] * N_LASERS
     if len(scale) != N_LASERS:
         raise SystemExit(f"laser_scale must have {N_LASERS} entries")
@@ -180,6 +223,12 @@ def main() -> int:
     speed = float(spec["speed_mm_s"]) * 1e-3          # m/s
     power = float(spec["power_w"])
     t0_k = float(spec["t0_c"]) + 273.15
+    # Wire feed temperature: defaults to the domain ambient (t0_c), i.e. the
+    # wire arrives at the same temperature as everything else and the inlet
+    # introduces no artificial thermal step. Set wire_t_c to model preheat
+    # (or a genuinely cold spool).
+    wire_t_k = float(spec.get("wire_t_c", spec["t0_c"])) + 273.15
+    v_wire = float(spec["wire_feed_mm_s"]) * 1e-3     # m/s
     track_m = args.track_mm * 1e-3
     end_time = track_m / speed
     if args.moving_frame:
@@ -187,6 +236,8 @@ def main() -> int:
             raise SystemExit("--moving-frame needs --end-time-ms "
                              "(no track length to derive endTime from)")
         end_time = (args.end_time_ms or 1.0) * 1e-3
+    if args.wire_feed and v_wire <= 0.0:
+        raise SystemExit("--wire-feed needs wire_feed_mm_s > 0")
     h = args.mesh_um * 1e-6                            # cell size [m]
 
     # Domain [m], z-up, substrate surface at z=0. Sized to ring+spot+track.
@@ -194,15 +245,42 @@ def main() -> int:
     # downstream (x−) side instead — room for the advected bead to end well
     # before the outlet (v*endTime of material passes through).
     reach = (RING_R_MM + SPOT_R_MM) * 1e-3 + 4 * h
-    if args.moving_frame:
-        x0, x1 = -reach - 3e-4 - speed * end_time, reach + 5e-4
+    if args.wire_feed:
+        # Snap every bound to a whole number of cells so x=0 and y=0 are cell
+        # FACES: the feed axis then sits on a cell corner and an even-width
+        # square wire column is exactly symmetric about it.
+        def ncell(length: float) -> int:
+            return max(1, math.ceil(length / h - 1e-9))
+        nx_neg = ncell(reach + 3e-4 + speed * end_time)
+        nx_pos = ncell(reach + 5e-4)
+        ny_half = ncell(reach + 2e-4)
+        nz_bot = ncell(8e-4)
+        nz_top = ncell(args.wire_top_mm * 1e-3)
+        x0, x1 = -nx_neg * h, nx_pos * h
+        y0, y1 = -ny_half * h, ny_half * h
+        z0, z1 = -nz_bot * h, nz_top * h
+        nx, ny = nx_neg + nx_pos, 2 * ny_half
     else:
-        x0, x1 = -reach - 3e-4, reach + track_m + 5e-4
-    y0, y1 = -reach - 2e-4, reach + 2e-4
-    z0, z1 = -8e-4, (15e-4 if args.wire_stub else 5e-4)
-    nx, ny = (max(8, round((b - a) / h)) for a, b in ((x0, x1), (y0, y1)))
-    nz_bot, nz_top = max(4, round(-z0 / h)), max(4, round(z1 / h))
+        if args.moving_frame:
+            x0, x1 = -reach - 3e-4 - speed * end_time, reach + 5e-4
+        else:
+            x0, x1 = -reach - 3e-4, reach + track_m + 5e-4
+        y0, y1 = -reach - 2e-4, reach + 2e-4
+        z0, z1 = -8e-4, (15e-4 if args.wire_stub else 5e-4)
+        nx, ny = (max(8, round((b - a) / h)) for a, b in ((x0, x1), (y0, y1)))
+        nz_bot, nz_top = max(4, round(-z0 / h)), max(4, round(z1 / h))
     nz = nz_bot + nz_top
+
+    # Wire cross-section: an equal-area SQUARE snapped to an even number of
+    # cells (so it straddles x=y=0 symmetrically). The feed velocity is then
+    # rescaled to keep the VOLUMETRIC feed rate at the commanded value — mass
+    # per unit track length is what sets the bead, not the inlet velocity.
+    r_wire = WIRE_D_MM * 1e-3 / 2.0
+    a_wire = math.pi * r_wire ** 2
+    n_wire = max(2, 2 * max(1, round(math.sqrt(a_wire) / (2 * h))))
+    half_wire = n_wire * h / 2.0
+    a_patch = (n_wire * h) ** 2
+    v_wire_eff = v_wire * a_wire / a_patch
 
     out = args.out.resolve()
     if out.exists():
@@ -258,10 +336,35 @@ def main() -> int:
         foam_header("uniformDimensionedVectorField", "g", "constant")
         + "dimensions      [0 1 -2 0 0 0 0];\nvalue           (0 0 -9.81);\n")
 
+    if args.wire_feed:
+        # Carve wireInlet out of the top boundary. A thin slab at z=z1 catches
+        # only boundary faces (the topmost internal horizontal faces are a full
+        # cell below), so a plain boxToFace is unambiguous — no patch subsetting
+        # and no extra blockMesh topology.
+        (out / "system/topoSetDict").write_text(
+            foam_header("dictionary", "topoSetDict", "system")
+            + "actions\n(\n    {\n"
+            "        name    wireInletFaces;\n"
+            "        type    faceSet;\n"
+            "        action  new;\n"
+            "        source  boxToFace;\n"
+            f"        box     ({-half_wire:.9e} {-half_wire:.9e} {z1 - 0.25*h:.9e})\n"
+            f"                ({half_wire:.9e} {half_wire:.9e} {z1 + 0.25*h:.9e});\n"
+            "    }\n);\n")
+        (out / "system/createPatchDict").write_text(
+            foam_header("dictionary", "createPatchDict", "system")
+            + "pointSync false;\n\npatches\n(\n    {\n"
+            "        name            wireInlet;\n"
+            "        patchInfo       { type patch; }\n"
+            "        constructFrom   set;\n"
+            "        set             wireInletFaces;\n"
+            "    }\n);\n")
+
     # Moving frame: initialise solid metal already at the substrate velocity so
     # there is no spin-up transient against the inlet (the Darcy sink would do
     # it within microseconds anyway).
     u_sub = f"({-speed:.6e} 0 0)"
+    u_wire = f"(0 0 {-v_wire_eff:.6e})"
     metal_values = "            volScalarFieldValue alpha.metal 1\n"
     if args.moving_frame:
         metal_values += f"            volVectorFieldValue U {u_sub}\n"
@@ -278,6 +381,20 @@ def main() -> int:
             "        p2 (0 0 1.1e-3);\n"
             "        radius 0.5e-3;\n"
             "        fieldValues\n        (\n" + metal_values + "        );\n    }\n"
+        )
+    if args.wire_feed:
+        # The fed column, initialised full height (z 0..z1) so its top face is
+        # the wireInlet patch: no detached-inlet transient at t=0, and the
+        # marker is 1 through the whole column from the first step.
+        wire_region = (
+            "    boxToCell\n    {\n"
+            f"        box ({-half_wire:.9e} {-half_wire:.9e} 0)"
+            f" ({half_wire:.9e} {half_wire:.9e} {z1 + h:.9e});\n"
+            "        fieldValues\n        (\n"
+            "            volScalarFieldValue alpha.metal 1\n"
+            "            volScalarFieldValue wireMarker 1\n"
+            f"            volVectorFieldValue U {u_wire}\n"
+            "        );\n    }\n"
         )
     (out / "system/setFieldsDict").write_text(
         foam_header("dictionary", "setFieldsDict", "system")
@@ -360,6 +477,13 @@ def main() -> int:
             fh.write("\n// Co-moving frame (tools/make_case.py --moving-frame):\n"
                      "// solidified material is driven to the substrate velocity.\n"
                      f"substrateVelocity {u_sub};\n")
+            if args.wire_feed:
+                fh.write("\n// Wire feed (tools/make_case.py --wire-feed): solid metal\n"
+                         "// carrying wireMarker = 1 is driven along the feed axis\n"
+                         "// instead. Velocity is area-corrected (square inlet patch\n"
+                         "// of the same area as the round wire) so the volumetric\n"
+                         "// feed rate is the commanded one.\n"
+                         f"wireVelocity {u_wire};\n")
 
         # leftWall/rightWall became outlet / inletMetal+inletGas; splice the new
         # boundaryField entries into every template initial field.
@@ -418,6 +542,94 @@ def main() -> int:
             "        type            fixedValue;\n"
             "        value           uniform -1.0;\n    }\n"))
 
+    if args.wire_feed:
+        # wireInlet is a velocity inlet of solid metal at the feed temperature.
+        # Laser_boundary keeps the atmosphere value (+1): the patch is still
+        # part of the same physical top boundary, so ray behaviour is unchanged
+        # by the split.
+        _append_patches(out / "initial/U", (
+            "    wireInlet\n    {\n"
+            "        type            fixedValue;\n"
+            f"        value           uniform {u_wire};\n    }}\n"))
+        _append_patches(out / "initial/T", (
+            "    wireInlet\n    {\n"
+            "        type            fixedValue;\n"
+            f"        value           uniform {wire_t_k:.2f};\n    }}\n"))
+        _append_patches(out / "initial/alpha.metal", (
+            "    wireInlet\n    {\n"
+            "        type            fixedValue;\n"
+            "        value           uniform 1;\n    }\n"))
+        _append_patches(out / "initial/p_rgh", (
+            "    wireInlet\n    {\n"
+            "        type            fixedFluxPressure;\n"
+            "        value           uniform 0;\n    }\n"))
+        _append_patches(out / "initial/Laser_boundary", (
+            "    wireInlet\n    {\n"
+            "        type            fixedValue;\n"
+            "        value           uniform 1.0;\n    }\n"))
+        (out / "initial/wireMarker").write_text(
+            foam_header("volScalarField", "wireMarker")
+            + "dimensions      [0 0 0 0 0 0 0];\n\ninternalField   uniform 0;\n\n"
+            "boundaryField\n{\n"
+            "    frontAndBack\n    {\n        type            zeroGradient;\n    }\n"
+            "    lowerWall\n    {\n        type            zeroGradient;\n    }\n"
+            "    atmosphere\n    {\n        type            inletOutlet;\n"
+            "        inletValue      uniform 0;\n        value           uniform 0;\n    }\n"
+            "    inletMetal\n    {\n        type            fixedValue;\n"
+            "        value           uniform 0;\n    }\n"
+            "    inletGas\n    {\n        type            inletOutlet;\n"
+            "        inletValue      uniform 0;\n        value           uniform 0;\n    }\n"
+            "    outlet\n    {\n        type            zeroGradient;\n    }\n"
+            "    wireInlet\n    {\n        type            fixedValue;\n"
+            "        value           uniform 1;\n    }\n"
+            "    defaultFaces\n    {\n        type            empty;\n    }\n}\n")
+
+        # The marker rides the volumetric flux; upwind keeps it bounded, which
+        # is all a region switch needs.
+        _sub_once(out / "system/fvSchemes",
+                  "    div(rhophicp,T)   Gauss upwind;",
+                  "    div(rhophicp,T)   Gauss upwind;\n"
+                  "    div(phi,wireMarker) Gauss upwind;")
+        _sub_once(out / "system/fvSolution",
+                  "    TFinal\n    {\n        $T;\n    }",
+                  "    TFinal\n    {\n        $T;\n    }\n\n"
+                  "    \"wireMarker.*\"\n    {\n"
+                  "        solver          smoothSolver;\n"
+                  "        smoother        symGaussSeidel;\n"
+                  "        tolerance       1e-9;\n"
+                  "        relTol          0;\n    }")
+
+    if args.wire_feed:
+        # Mass-conservation audit. isoAdvector does not register a metal-only
+        # face flux, but rhoPhi and phi are registered, and
+        # alphaPhi = (rhoPhi - rho2*phi)/(rho1 - rho2) exactly (rhoPhi is
+        # linear in the face alpha), so summing both per patch is enough to
+        # reconstruct the metal volume flux through every boundary offline.
+        fos = ["    metalVolume\n    {\n"
+               "        type            volFieldValue;\n"
+               "        libs            (fieldFunctionObjects);\n"
+               "        regionType      all;\n"
+               "        operation       volIntegrate;\n"
+               "        fields          (alpha.metal);\n"
+               "        writeControl    timeStep;\n"
+               "        writeInterval   20;\n"
+               "        writeFields     false;\n"
+               "        log             false;\n    }\n"]
+        for patch in ("wireInlet", "inletMetal", "outlet", "atmosphere"):
+            fos.append(f"    flux_{patch}\n    {{\n"
+                       "        type            surfaceFieldValue;\n"
+                       "        libs            (fieldFunctionObjects);\n"
+                       "        regionType      patch;\n"
+                       f"        name            {patch};\n"
+                       "        operation       sum;\n"
+                       "        fields          (phi rhoPhi);\n"
+                       "        writeControl    timeStep;\n"
+                       "        writeInterval   20;\n"
+                       "        writeFields     false;\n"
+                       "        log             false;\n    }\n")
+        with cd.open("a") as fh:
+            fh.write("\nfunctions\n{\n" + "\n".join(fos) + "}\n")
+
     (out / "case-def.json").write_text(json.dumps(spec, indent=2) + "\n")
     moving_note = ""
     if args.moving_frame:
@@ -426,21 +638,50 @@ def main() -> int:
             f"({-speed*1e3:.1f} 0 0) mm/s (transportProperties substrateVelocity; "
             "x+ = inletMetal/inletGas, x- = one combined outlet patch, "
             "pressure-anchored)\n")
+    wire_note = ""
+    run_pre = ""
+    if args.wire_feed:
+        run_pre = "topoSet && createPatch -overwrite && "
+        wire_note = (
+            f"- WIRE FEED: O{WIRE_D_MM} mm wire fed down -z through the wireInlet patch\n"
+            f"  - patch = square {n_wire}x{n_wire} cells = "
+            f"{n_wire*h*1e3:.3f} x {n_wire*h*1e3:.3f} mm "
+            f"({a_patch*1e6:.4f} mm2) vs the round wire's {a_wire*1e6:.4f} mm2\n"
+            f"  - commanded feed {v_wire*1e3:.2f} mm/s -> inlet velocity "
+            f"{v_wire_eff*1e3:.3f} mm/s (area-corrected: same "
+            f"{v_wire*a_wire*1e9:.3f} mm3/s volumetric rate)\n"
+            f"  - deposited cross-section at {speed*1e3:.1f} mm/s travel = "
+            f"{a_wire/speed*1e6:.3f} mm2\n"
+            f"  - wire feed temperature {wire_t_k:.1f} K "
+            f"(case-def wire_t_c; default = t0_c)\n"
+            f"  - column initialised full height (z 0..{z1*1e3:.2f} mm), so the\n"
+            f"    inlet is fed from t=0 with no detached-wire transient\n"
+            f"  - wireMarker (solver field) selects the Darcy target velocity:\n"
+            f"    1 = unmelted wire -> driven to {u_wire}, 0 = bead/substrate ->\n"
+            f"    driven to {u_sub}; melting sets it back to 0 permanently\n")
     (out / "README.md").write_text(
-        "Generated by tools/make_case.py — 9-beam M600 ring on bare substrate.\n\n"
-        f"- case-def: see case-def.json (t0 {t0_k:.0f} K, {power:.0f} W total, "
+        "Generated by tools/make_case.py — 9-beam M600 ring"
+        + (" with continuous wire feed.\n\n" if args.wire_feed
+           else " on bare substrate.\n\n")
+        + f"- case-def: see case-def.json (t0 {t0_k:.0f} K, {power:.0f} W total, "
         f"{speed*1e3:.1f} mm/s, track {args.track_mm} mm, endTime {end_time:.4g} s)\n"
-        + moving_note +
+        + moving_note + wire_note +
         f"- mesh {args.mesh_um:.0f} um -> {nx}x{ny}x{nz} = {nx*ny*nz} cells\n"
         f"- head: {N_LASERS} beams, ring r {RING_R_MM} mm, incidence {INCIDENCE_DEG} deg, "
         f"spot r {SPOT_R_MM} mm; per-beam scale {scale}\n"
         "- material: template transportProperties with 316L Tsolidus/Tliquidus/sigma "
         "overrides; full 316L property audit is TODO\n\n"
-        "Run:  blockMesh && cp -r initial 0 && setFields && decomposePar "
+        f"Run:  blockMesh && {run_pre}cp -r initial 0 && setFields && decomposePar "
         "&& mpirun -np <n> laserbeamFoam -parallel\n")
     frame = " [moving frame]" if args.moving_frame else ""
+    frame += " [wire feed]" if args.wire_feed else ""
     print(f"case written: {out}{frame}\n  mesh {nx}x{ny}x{nz}={nx*ny*nz} cells, endTime {end_time:.4g}s, "
           f"{N_LASERS} beams @ {power/N_LASERS:.0f} W nominal each")
+    if args.wire_feed:
+        print(f"  wire: {n_wire}x{n_wire} cells ({a_patch*1e6:.4f} mm2 vs round "
+              f"{a_wire*1e6:.4f} mm2), inlet U = {v_wire_eff*1e3:.3f} mm/s "
+              f"(commanded {v_wire*1e3:.2f} mm/s), "
+              f"{v_wire*a_wire*1e9:.3f} mm3/s, T = {wire_t_k:.1f} K")
     return 0
 
 

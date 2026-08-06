@@ -23,6 +23,10 @@
       "type": "number",
       "description": "Working distance [mm]: nozzle tip to local deposition surface (docs/PROCESS_BEHAVIOR.md sign conventions)."
     },
+    "wire_t_c": {
+      "type": "number",
+      "description": "Optional wire feed temperature [°C] where it enters the model domain. Omit for no modelled preheat, in which case an engine should use the domain ambient (t0_c) so the feed introduces no artificial thermal step. Set it to study preheat / hot-wire feeding."
+    },
     "t0_c": {
       "type": "number",
       "description": "Interpass/base temperature [°C] of the substrate volume the track lands on — simcal's RC-solve T₀ at the reproduced segment. The handshake variable. State the RC parameter convention (default vs fleet) in provenance."

@@ -1,0 +1,13 @@
+{
+  "power_w": 900,
+  "speed_mm_s": 10.0,
+  "wire_feed_mm_s": 12.73,
+  "wd_mm": 6.25,
+  "t0_c": 400,
+  "geometry_class": "bulk",
+  "provenance": {
+    "tool": "A3 wire-fed bead — the VOF cross-check of the SPH engine's A3 attempt",
+    "date": "2026-08-06",
+    "note": "Same operating point the implicit-SPH engine ran as A3 (instant feed -> stubbing; 20 ms delayed feed -> stub-then-melt-back sheet; no liquid bridge either way). wd_mm 6.25 is the nominal working distance (Lukas, 2026-08-06); the VOF domain does not resolve the nozzle standoff, it is recorded for provenance only. wire_t_c is omitted, so the wire enters at the 400 C domain ambient — already generously preheated relative to a room-temperature spool, which makes a failure to bridge the stronger result."
+  }
+}
