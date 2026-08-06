@@ -20,8 +20,11 @@ fi
 
 echo "== solver build =="
 cd ~/meltio-cfd/meltio-meltpool-cfd
+# OpenFOAM's bashrc is not `set -u`-safe (WM_PROJECT_DIR unbound) — relax around it.
+set +u
 # shellcheck disable=SC1091
 source /usr/lib/openfoam/openfoam2506/etc/bashrc || true
+set -u
 export WM_NCOMPPROCS="$(nproc)"
 ./Allwmake > ~/meltio-cfd/logs/allwmake.log 2>&1
 tail -3 ~/meltio-cfd/logs/allwmake.log
