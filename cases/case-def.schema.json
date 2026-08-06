@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Machine-Software/meltio-meltpool-cfd/cases/case-def.schema.json",
+  "title": "Meltio track-sim case definition",
+  "description": "The shared parameter contract between simcal (which emits sweep points from register/RC-solve data) and any track-scale engine that runs them (this repo's VOF anchor, a future implicit-SPH sweep engine). See MELTIO.md and the monorepo's docs/MULTIPHYSICS_TRACK_SIM.md §4.",
+  "type": "object",
+  "required": ["power_w", "speed_mm_s", "wire_feed_mm_s", "wd_mm", "t0_c", "geometry_class"],
+  "additionalProperties": false,
+  "properties": {
+    "power_w": {
+      "type": "number", "minimum": 0, "maximum": 1200,
+      "description": "Total commanded laser power [W], summed over the ring. Per-laser derating goes in laser_scale."
+    },
+    "speed_mm_s": {
+      "type": "number", "exclusiveMinimum": 0,
+      "description": "Travel (TCP) speed [mm/s]. NOTE the register stores mm/min — convert before emitting (the /60 trap, simcal beadresp.register_speed_mm_s)."
+    },
+    "wire_feed_mm_s": {
+      "type": "number", "minimum": 0,
+      "description": "Wire feed speed [mm/s], Ø1.0 mm wire."
+    },
+    "wd_mm": {
+      "type": "number",
+      "description": "Working distance [mm]: nozzle tip to local deposition surface (docs/PROCESS_BEHAVIOR.md sign conventions)."
+    },
+    "t0_c": {
+      "type": "number",
+      "description": "Interpass/base temperature [°C] of the substrate volume the track lands on — simcal's RC-solve T₀ at the reproduced segment. The handshake variable. State the RC parameter convention (default vs fleet) in provenance."
+    },
+    "geometry_class": {
+      "type": "string", "enum": ["bulk", "thin_wall", "edge", "substrate"],
+      "description": "Local geometry archetype under the track: bulk infill, thin wall (width ≤ ~2 beads), part edge / overhang rim, or bare build plate."
+    },
+    "laser_scale": {
+      "type": "array", "items": {"type": "number", "minimum": 0, "maximum": 1},
+      "minItems": 9, "maxItems": 9,
+      "description": "Optional per-laser power scaling for the 9-beam ring (index = laser id). Omit for a healthy head; [0,1,1,1,1,1,1,1,1] is the dead-laser-#0 octagon replay."
+    },
+    "material": {
+      "type": "string", "default": "316LSi",
+      "description": "Feedstock alloy. Only 316LSi has calibrated absolute constants today (simcal materials.py caveat)."
+    },
+    "provenance": {
+      "type": "object", "additionalProperties": true,
+      "description": "Free-form origin record: emitting tool + version, source print/slice/segment ids, RC parameter convention used for t0_c."
+    }
+  }
+}
