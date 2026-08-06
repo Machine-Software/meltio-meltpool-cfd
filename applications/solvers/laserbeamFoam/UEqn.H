@@ -71,6 +71,15 @@ fvVectorMatrix UEqn
     fvOptions(rho, U)
 );
 
+if (movingFrame)
+{
+    // Retarget the Darcy solidification sink: together with the
+    // implicit fvm::Sp(DC, U) above this gives DC*(U - Usubstrate),
+    // driving solidified material to the substrate velocity rather
+    // than to rest.
+    UEqn -= DC*Usubstrate;
+}
+
 UEqn.relax();
 
 fvOptions.constrain(UEqn);

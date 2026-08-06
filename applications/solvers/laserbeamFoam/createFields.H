@@ -689,6 +689,31 @@ const dimensionedScalar DarcyConstantsmall
     "DarcyConstantsmall", dimless, 1.0e-12
 );
 
+// Co-moving-frame support: when set, the Darcy solidification sink in
+// UEqn.H drives the velocity towards this uniform substrate velocity
+// instead of rest, so a translating-substrate (quasi-steady bead) case
+// can be run with stationary heat sources.  Optional; the default
+// (0 0 0) leaves the solver behaviour identical to the unmodified code
+// (the extra source term is not assembled at all in that case).
+const dimensionedVector Usubstrate
+(
+    "substrateVelocity",
+    dimVelocity,
+    transportProperties.lookupOrDefault<vector>
+    (
+        "substrateVelocity",
+        vector::zero
+    )
+);
+
+const bool movingFrame(mag(Usubstrate.value()) > SMALL);
+
+if (movingFrame)
+{
+    Info<< "Co-moving frame active: substrateVelocity = "
+        << Usubstrate.value() << " m/s" << endl;
+}
+
 
 
 // volVectorField gradAlpha(fvc::grad(alpha1));
