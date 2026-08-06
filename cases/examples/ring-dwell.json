@@ -2,7 +2,7 @@
   "power_w": 900,
   "speed_mm_s": 0.1,
   "wire_feed_mm_s": 15.28,
-  "wd_mm": 6.0,
+  "wd_mm": 6.25,
   "t0_c": 25,
   "geometry_class": "substrate",
   "provenance": {"tool": "ring dwell validation (stationary pool formation)", "date": "2026-08-06"}
